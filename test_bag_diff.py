@@ -1,4 +1,7 @@
 import json
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -42,6 +45,36 @@ def test_formats_read_the_same(tmp_path, writer, name):
     got, want = bag_diff.read_bag(tmp_path / name), bag_diff.read_bag(BAD)
     assert got.stamps == want.stamps
     assert got.tf == want.tf
+
+
+def compressor(name):
+    if not shutil.which(name):
+        pytest.skip(f"{name} command not installed")
+    return lambda data: subprocess.run(
+        [name, "-q", "-c"], input=data, capture_output=True, check=True).stdout
+
+
+@pytest.mark.parametrize("name", ["zstd", "lz4"])
+@pytest.mark.parametrize("use_cli", [False, True])
+def test_compressed_chunks(tmp_path, monkeypatch, name, use_cli):
+    path = tmp_path / "z.mcap"
+    samples.write_mcap(path, samples.messages(True), True, name, compressor(name))
+    if use_cli:  # hide the Python packages to force the command line fallback
+        for module in ("zstandard", "lz4", "lz4.frame"):
+            monkeypatch.setitem(sys.modules, module, None)
+    got, want = bag_diff.read_bag(path), bag_diff.read_bag(BAD)
+    assert got.stamps == want.stamps
+    assert got.tf == want.tf
+
+
+@pytest.mark.parametrize("name", ["zstd", "lz4"])
+def test_corrupt_chunk_is_an_error(tmp_path, name):
+    compress = compressor(name)
+    path = tmp_path / "bad.mcap"
+    for broken in (lambda d: compress(d)[:-20], lambda d: compress(d[:-1] + b"x")):
+        samples.write_mcap(path, samples.messages(), True, name, broken)
+        with pytest.raises(bag_diff.BagError):
+            bag_diff.read_bag(path)
 
 
 def test_split_bag_directory(tmp_path):

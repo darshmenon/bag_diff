@@ -3,6 +3,7 @@
 
 import sqlite3
 import struct
+import zlib
 from pathlib import Path
 
 SECOND = 1_000_000_000
@@ -88,7 +89,7 @@ def text(value):
     return struct.pack("<I", len(value)) + value.encode()
 
 
-def write_mcap(path, msgs, chunked=False):
+def write_mcap(path, msgs, chunked=False, compression="", compress=None):
     topics = sorted({m[0] for m in msgs})
     body = b""
     for i, topic in enumerate(topics, 1):
@@ -98,8 +99,9 @@ def write_mcap(path, msgs, chunked=False):
         head = struct.pack("<HIQQ", topics.index(topic) + 1, seq, ns, ns)
         body += record(0x05, head + data)
     if chunked:
-        head = struct.pack("<QQQI", msgs[0][1], msgs[-1][1], len(body), 0)
-        body = record(0x06, head + text("") + struct.pack("<Q", len(body)) + body)
+        head = struct.pack("<QQQI", msgs[0][1], msgs[-1][1], len(body), zlib.crc32(body))
+        data = compress(body) if compress else body
+        body = record(0x06, head + text(compression) + struct.pack("<Q", len(data)) + data)
     magic = b"\x89MCAP0\r\n"
     Path(path).write_bytes(
         magic

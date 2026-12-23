@@ -45,7 +45,7 @@ Counts are compared as totals, so record both bags over the same scenario and du
 
 ## Limits
 
-- zstd or lz4 compressed MCAP chunks need `pip install zstandard` or `pip install lz4`.
+- zstd and lz4 compressed MCAP chunks are read with the `zstandard` or `lz4` Python package, or the `zstd` or `lz4` command if the package is missing. The command is slower on bags with many chunks.
 - rosbag2 file compression (`.db3.zstd`) is not supported; decompress first.
 
 ## Development

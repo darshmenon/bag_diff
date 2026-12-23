@@ -7,7 +7,9 @@ import math
 import re
 import sqlite3
 import struct
+import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 TF_TYPE = "tf2_msgs/msg/TFMessage"
@@ -104,21 +106,31 @@ def read_sqlite(path, bag):
 
 
 def decompress(compression, data, size):
+    """Decompress one MCAP chunk. Uses the Python package, else the command line tool."""
     if not compression:
         return data
+    if compression not in ("zstd", "lz4"):
+        raise BagError(f"unknown MCAP compression '{compression}'")
     try:
         if compression == "zstd":
             import zstandard
 
             return zstandard.ZstdDecompressor().decompress(data, max_output_size=size)
-        if compression == "lz4":
-            import lz4.frame
+        import lz4.frame
 
-            return lz4.frame.decompress(data)
+        return lz4.frame.decompress(data)
     except ImportError:
+        pass
+    except Exception as exc:  # each library raises its own error type
+        raise BagError(f"corrupt {compression} chunk: {exc}")
+    try:
+        done = subprocess.run([compression, "-d", "-q", "-c"], input=data, capture_output=True)
+    except FileNotFoundError:
         package = "zstandard" if compression == "zstd" else "lz4"
         raise BagError(f"{compression} compressed MCAP needs: pip install {package}")
-    raise BagError(f"unknown MCAP compression '{compression}'")
+    if done.returncode:
+        raise BagError(f"corrupt {compression} chunk")
+    return done.stdout
 
 
 def mcap_string(body, pos):
@@ -146,6 +158,8 @@ def chunk_records(data):
     while pos < len(data):
         opcode, size = struct.unpack_from("<BQ", data, pos)
         pos += 9
+        if pos + size > len(data):
+            raise BagError("corrupt MCAP chunk: record runs past the end")
         yield opcode, data[pos:pos + size]
         pos += size
 
@@ -168,11 +182,14 @@ def read_mcap(path, bag):
                 raise BagError(f"{path}: message on undeclared channel {channel_id}")
             bag.add_message(channels[channel_id], log_time, body[22:])
         elif opcode == 0x06:  # chunk
-            (size,) = struct.unpack_from("<Q", body, 16)
+            size, crc = struct.unpack_from("<QI", body, 16)
             compression, pos = mcap_string(body, 28)
             (length,) = struct.unpack_from("<Q", body, pos)
             data = body[pos + 8:pos + 8 + length]
-            for inner in chunk_records(decompress(compression, data, size)):
+            data = decompress(compression, data, size)
+            if len(data) != size or (crc and zlib.crc32(data) != crc):
+                raise BagError(f"{path}: corrupt MCAP chunk (size or CRC mismatch)")
+            for inner in chunk_records(data):
                 handle_record(*inner)
 
     try:
