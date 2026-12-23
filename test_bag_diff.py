@@ -106,3 +106,62 @@ def test_unreadable_input_is_an_error_not_a_pass(tmp_path):
     for path in (cut, junk, tmp_path / "nope.mcap"):
         assert bag_diff.main([str(BASE), str(path)]) == 2
     assert bag_diff.main([str(BASE), str(BASE), "--ignore", "."]) == 2
+
+
+def zstd_file(src, dest):
+    if not shutil.which("zstd"):
+        pytest.skip("zstd command not installed")
+    dest.write_bytes(subprocess.run(
+        ["zstd", "-q", "-c", str(src)], capture_output=True, check=True).stdout)
+
+
+@pytest.mark.parametrize("use_cli", [False, True])
+@pytest.mark.parametrize("writer,name", [
+    (samples.write_sqlite, "a.db3"),
+    (samples.write_mcap, "a.mcap"),
+])
+def test_file_compressed_bags(tmp_path, monkeypatch, use_cli, writer, name):
+    if use_cli:
+        monkeypatch.setitem(sys.modules, "zstandard", None)
+    plain = tmp_path / name
+    writer(plain, samples.messages(regressed=True))
+    bag_dir = tmp_path / "bag"
+    bag_dir.mkdir()
+    zstd_file(plain, bag_dir / (name + ".zstd"))
+    want = bag_diff.read_bag(BAD)
+    for path in (bag_dir, bag_dir / (name + ".zstd")):
+        got = bag_diff.read_bag(path)
+        assert got.stamps == want.stamps
+        assert got.tf == want.tf
+
+
+def test_corrupt_file_compression_is_an_error(tmp_path):
+    plain = tmp_path / "a.db3"
+    samples.write_sqlite(plain, samples.messages())
+    packed = tmp_path / "a.db3.zstd"
+    zstd_file(plain, packed)
+    packed.write_bytes(packed.read_bytes()[:-30])
+    assert bag_diff.main([str(BASE), str(packed)]) == 2
+
+
+def test_per_topic_tolerance():
+    base, bad = bag_diff.read_bag(BASE), bag_diff.read_bag(BAD)
+    plain = failures(bag_diff.compare(base, bad))
+    assert ("count", "/scan") in plain
+    loose = failures(bag_diff.compare(base, bad, tolerance={"/scan": 0.5}))
+    assert ("count", "/scan") not in loose and ("rate", "/scan") not in loose
+    assert ("gap", "/scan") in loose
+    glob = failures(bag_diff.compare(base, bad, tolerance={"/sc*": 0.5}))
+    assert ("count", "/scan") not in glob
+    tight = failures(bag_diff.compare(base, base, tolerance={"/scan": 0.0}))
+    assert not tight
+
+
+def test_tolerance_option(capsys):
+    args = [str(BASE), str(BAD), "--json"]
+    assert bag_diff.main(args + ["--tolerance", "/scan=50"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert ("count", "/scan") not in failures(report)
+    for bad_value in ("/scan", "=5", "/scan=abc", "/scan=-1"):
+        with pytest.raises(SystemExit):
+            bag_diff.main(args + ["--tolerance", bad_value])

@@ -2,7 +2,7 @@
 
 Regression check for ROS 2 bags. Compare a known-good recording with a new one and get a pass/fail report you can run in CI.
 
-Reads rosbag2 sqlite3 (`.db3`) and MCAP, as single files or bag directories. Needs Python 3.8+ and no ROS install.
+Reads rosbag2 sqlite3 (`.db3`) and MCAP, including file-compressed `.zstd` bags, as single files or bag directories. Needs Python 3.8+ and no ROS install.
 
 ## Usage
 
@@ -33,7 +33,7 @@ Exit code: `0` pass, `1` regression, `2` bag could not be read or compared.
 | tf | a transform disappeared | |
 | tf_jump | a transform jumps more often than in the baseline | `--jump-translation` (0.5 m), `--jump-rotation` (30 deg) |
 
-Use `--ignore REGEX` for irregular topics such as `/rosout`, `--json` for machine-readable output and `-v` to list passing checks.
+Use `--tolerance TOPIC=PERCENT` (repeatable, glob patterns such as `/camera/*=25` work) to override both the count and rate tolerance for chosen topics; the first matching option wins. Use `--ignore REGEX` for irregular topics such as `/rosout`, `--json` for machine-readable output and `-v` to list passing checks.
 
 Counts are compared as totals, so record both bags over the same scenario and duration. Times are bag receive times. `/tf_static` is only checked for presence, type and count.
 
@@ -46,7 +46,7 @@ Counts are compared as totals, so record both bags over the same scenario and du
 ## Limits
 
 - zstd and lz4 compressed MCAP chunks are read with the `zstandard` or `lz4` Python package, or the `zstd` or `lz4` command if the package is missing. The command is slower on bags with many chunks.
-- rosbag2 file compression (`.db3.zstd`) is not supported; decompress first.
+- rosbag2 file compression (`.db3.zstd`, `.mcap.zstd`) is read by decompressing each file to a temporary file, with the `zstandard` package or the `zstd` command.
 
 ## Development
 

@@ -2,6 +2,7 @@
 """Regression diff for two rosbag2 recordings (sqlite3 or MCAP)."""
 
 import argparse
+import fnmatch
 import json
 import math
 import re
@@ -9,6 +10,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 
@@ -205,22 +207,58 @@ def read_mcap(path, bag):
 READERS = {".db3": read_sqlite, ".mcap": read_mcap}
 
 
+def inner_suffix(path):
+    """Suffix of the data file, looking through a rosbag2 file compression suffix."""
+    if path.suffix == ".zstd":
+        return Path(path.stem).suffix
+    return path.suffix
+
+
+def unzstd(src, dest):
+    """Stream-decompress a whole zstd file (rosbag2 file compression) to dest."""
+    try:
+        import zstandard
+    except ImportError:
+        zstandard = None
+    try:
+        if zstandard:
+            with open(src, "rb") as fin, open(dest, "wb") as fout:
+                zstandard.ZstdDecompressor().copy_stream(fin, fout)
+            return
+        done = subprocess.run(["zstd", "-d", "-q", "-f", "-o", str(dest), str(src)],
+                              capture_output=True)
+    except FileNotFoundError:
+        raise BagError("zstd compressed bags need: pip install zstandard")
+    except zstandard.ZstdError as exc:
+        raise BagError(f"{src}: corrupt zstd file: {exc}")
+    if done.returncode:
+        raise BagError(f"{src}: corrupt zstd file")
+
+
+def read_file(file, bag):
+    suffix = inner_suffix(file)
+    if file.suffix != ".zstd":
+        return READERS[suffix](file, bag)
+    with tempfile.TemporaryDirectory() as tmp:
+        plain = Path(tmp) / file.stem
+        unzstd(file, plain)
+        READERS[suffix](plain, bag)
+
+
 def read_bag(path):
     """Read a bag file, or a rosbag2 directory with split files."""
     path = Path(path)
     if not path.exists():
         raise BagError(f"{path}: no such file or directory")
     if path.is_dir():
-        files = sorted(f for f in path.iterdir() if f.suffix in READERS)
-        if any(f.suffix == ".zstd" for f in path.iterdir()):
-            raise BagError(f"{path}: file-compressed bags are not supported, decompress first")
+        files = sorted(f for f in path.iterdir() if inner_suffix(f) in READERS)
     else:
-        files = [path] if path.suffix in READERS else []
+        files = [path] if inner_suffix(path) in READERS else []
     if not files:
         raise BagError(f"{path}: no .db3 or .mcap data found")
     bag = Bag()
     for file in files:
-        READERS[file.suffix](file, bag)
+        read_file(file, bag)
     return bag.finish()
 
 
@@ -245,8 +283,16 @@ def count_jumps(samples, max_translation, max_rotation_deg):
 
 
 def compare(base, cand, rate_tol=0.1, count_tol=0.1, gap_factor=2.0, min_gap=0.05,
-            jump_translation=0.5, jump_rotation=30.0, ignore=None):
+            jump_translation=0.5, jump_rotation=30.0, ignore=None, tolerance=None):
     checks = []
+    overrides = tolerance or {}
+
+    def tolerances(topic):
+        for pattern, fraction in overrides.items():
+            if fnmatch.fnmatchcase(topic, pattern):
+                return fraction, fraction
+        return count_tol, rate_tol
+
 
     def check(name, subject, ok, detail):
         checks.append({"check": name, "subject": subject, "ok": ok, "detail": detail})
@@ -266,9 +312,10 @@ def compare(base, cand, rate_tol=0.1, count_tol=0.1, gap_factor=2.0, min_gap=0.0
             continue
         if base.types[topic] != cand.types[topic]:
             check("type", topic, False, f"{base.types[topic]} -> {cand.types[topic]}")
+        topic_count_tol, topic_rate_tol = tolerances(topic)
         a, b = topic_stats(base.stamps[topic]), topic_stats(cand.stamps[topic])
         change = (b["count"] - a["count"]) / a["count"]
-        check("count", topic, abs(change) <= count_tol,
+        check("count", topic, abs(change) <= topic_count_tol,
               f"{a['count']} -> {b['count']} ({change:+.1%})")
         if topic in STATIC_TOPICS or a["rate"] is None:
             continue
@@ -276,7 +323,7 @@ def compare(base, cand, rate_tol=0.1, count_tol=0.1, gap_factor=2.0, min_gap=0.0
             check("rate", topic, False, f"{a['rate']:.2f} Hz -> not measurable")
             continue
         change = (b["rate"] - a["rate"]) / a["rate"]
-        check("rate", topic, abs(change) <= rate_tol,
+        check("rate", topic, abs(change) <= topic_rate_tol,
               f"{a['rate']:.2f} -> {b['rate']:.2f} Hz ({change:+.1%})")
         limit = max(a["max_gap"] * gap_factor, min_gap)
         check("gap", topic, b["max_gap"] <= limit,
@@ -297,6 +344,17 @@ def compare(base, cand, rate_tol=0.1, count_tol=0.1, gap_factor=2.0, min_gap=0.0
 
     new = sorted(t for t in cand.stamps if wanted(t) and cand.stamps[t] and not base.stamps.get(t))
     return {"passed": all(c["ok"] for c in checks), "checks": checks, "new_topics": new}
+
+
+def parse_tolerance(text):
+    topic, sep, percent = text.rpartition("=")
+    try:
+        value = float(percent)
+    except ValueError:
+        value = -1.0
+    if not sep or not topic or value < 0:
+        raise argparse.ArgumentTypeError(f"expected TOPIC=PERCENT, got '{text}'")
+    return topic, value / 100
 
 
 def format_report(report, verbose=False):
@@ -323,10 +381,13 @@ def main(argv=None):
     parser.add_argument("--min-gap", type=float, default=0.05, help="gaps up to this many s always pass")
     parser.add_argument("--jump-translation", type=float, default=0.5, help="TF jump threshold, m")
     parser.add_argument("--jump-rotation", type=float, default=30.0, help="TF jump threshold, deg")
+    parser.add_argument("--tolerance", metavar="TOPIC=PERCENT", action="append", type=parse_tolerance,
+                        default=[], help="count and rate tolerance for one topic (glob ok), repeatable")
     parser.add_argument("--ignore", metavar="REGEX", help="skip topics matching this")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument("-v", "--verbose", action="store_true", help="also list passing checks")
     args = vars(parser.parse_args(argv))
+    args["tolerance"] = dict(args["tolerance"])
     as_json, verbose = args.pop("json"), args.pop("verbose")
     try:
         base = read_bag(args.pop("baseline"))
