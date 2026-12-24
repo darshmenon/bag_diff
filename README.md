@@ -4,22 +4,49 @@ Regression check for ROS 2 bags. Compare a known-good recording with a new one a
 
 Reads rosbag2 sqlite3 (`.db3`) and MCAP, including file-compressed `.zstd` bags, as single files or bag directories. Needs Python 3.8+ and no ROS install.
 
-## Usage
+## Install and first run
 
 ```bash
-python3 bag_diff.py samples/baseline.mcap samples/regressed.db3
+pip install git+https://github.com/darshmenon/bag_diff.git
+bag_diff --demo
 ```
+
+`--demo` builds two small sample bags (one MCAP, one sqlite3) and compares them, so it needs no robot, no ROS and no bag of your own. It prints (exit code 1, because the second bag regressed):
 
 ```
 FAIL missing  /cmd_vel: no messages in candidate
+     why: a topic the known-good run published is silent now, so whatever consumes it gets nothing
+     fix: check that the publishing node started and that the topic was recorded; use --ignore if it is meant to be gone
 FAIL count    /scan: 100 -> 73 (-27.0%)
+     why: the run produced noticeably fewer or more messages, so a node dropped data, stalled or ran a different scenario
+     fix: compare run length and scenario, then look for dropped frames or CPU load; widen --count-tol or --tolerance TOPIC=PERCENT if intended
 FAIL rate     /scan: 10.00 -> 7.27 Hz (-27.3%)
+     why: the publishing frequency changed, usually from load or a changed timer, which affects filters and control loops
+     fix: check CPU load and timer settings of the publisher; widen --rate-tol or --tolerance TOPIC=PERCENT if intended
 FAIL gap      /scan: max 0.100 -> 1.600 s (limit 0.200 s)
+     why: a long silence is a stall or dropout, even when the average rate still looks fine
+     fix: look at what ran in that window (logs, CPU, disk); raise --gap-factor or --min-gap for bursty topics
 FAIL tf_jump  map -> odom: jumps 0 -> 1 (largest 1.50 m, 0.0 deg)
+     why: the pose jumps more often than before, a sign of localization or odometry glitches
+     fix: inspect the pose source around the jump; raise --jump-translation or --jump-rotation if the jumps are expected
 FAIL: 5 of 12 checks failed
 ```
 
+To also install the `zstandard` and `lz4` packages for compressed bags, use `pip install "bag-diff[compressed] @ git+https://github.com/darshmenon/bag_diff.git"`. You can also run `bag_diff.py` straight from a checkout.
+
+## Use on your own bags
+
+```bash
+bag_diff golden/nav.mcap results/nav.mcap
+```
+
 Exit code: `0` pass, `1` regression, `2` bag could not be read or compared.
+
+Each failed check says why it matters and what to change. The same `why` and `fix` fields are in the `--json` output and in the JUnit report.
+
+## Why this and not ros2 bag info or rqt_bag
+
+`ros2 bag info` summarizes one bag and `rqt_bag` lets you look at one bag by eye. Neither says whether a new recording is worse than a good one. `bag_diff` compares two bags topic by topic (message count, rate, longest silence, message type, transform jumps), exits non-zero on a regression and explains each finding, so a CI job can fail on it without anyone watching a plot. It reads the bag files directly and needs no ROS install.
 
 ## Checks
 
@@ -33,15 +60,19 @@ Exit code: `0` pass, `1` regression, `2` bag could not be read or compared.
 | tf | a transform disappeared | |
 | tf_jump | a transform jumps more often than in the baseline | `--jump-translation` (0.5 m), `--jump-rotation` (30 deg) |
 
-Use `--tolerance TOPIC=PERCENT` (repeatable, glob patterns such as `/camera/*=25` work) to override both the count and rate tolerance for chosen topics; the first matching option wins. Use `--ignore REGEX` for irregular topics such as `/rosout`, `--json` for machine-readable output and `-v` to list passing checks.
+Use `--tolerance TOPIC=PERCENT` (repeatable, glob patterns such as `/camera/*=25` work) to override both the count and rate tolerance for chosen topics; the first matching option wins. Use `--ignore REGEX` for irregular topics such as `/rosout`, `--json` for machine-readable output, `--junit FILE` to also write a JUnit XML report (one test case per check) and `-v` to list passing checks.
 
 Counts are compared as totals, so record both bags over the same scenario and duration. Times are bag receive times. `/tf_static` is only checked for presence, type and count.
 
 ## CI
 
+The exit code gates the job, so the shortest form is one line:
+
 ```yaml
-- run: python3 bag_diff.py golden/nav.mcap results/nav.mcap
+- run: bag_diff golden/nav.mcap results/nav.mcap
 ```
+
+[`examples/github-actions.yml`](examples/github-actions.yml) is a complete workflow to copy: it installs the tool, compares with a golden bag, prints the report in the job summary, keeps the JUnit file as an artifact and still fails the job on a regression.
 
 ## Limits
 

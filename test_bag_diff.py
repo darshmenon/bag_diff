@@ -165,3 +165,65 @@ def test_tolerance_option(capsys):
     for bad_value in ("/scan", "=5", "/scan=abc", "/scan=-1"):
         with pytest.raises(SystemExit):
             bag_diff.main(args + ["--tolerance", bad_value])
+
+
+def test_junit_file_has_one_case_per_check(tmp_path, capsys):
+    import xml.etree.ElementTree as ET
+    out = tmp_path / "r.xml"
+    assert bag_diff.main([str(BASE), str(BAD), "--junit", str(out)]) == 1
+    capsys.readouterr()
+    suite = ET.parse(out).getroot()
+    cases = suite.findall("testcase")
+    assert suite.tag == "testsuite" and int(suite.get("tests")) == len(cases)
+    failed = {(c.get("classname"), c.get("name")) for c in cases if c.find("failure") is not None}
+    assert ("missing", "/cmd_vel") in failed
+    assert int(suite.get("failures")) == len(failed)
+
+
+def test_junit_for_a_passing_run_has_no_failures(tmp_path, capsys):
+    import xml.etree.ElementTree as ET
+    out = tmp_path / "r.xml"
+    assert bag_diff.main([str(BASE), str(BASE), "--junit", str(out)]) == 0
+    capsys.readouterr()
+    assert ET.parse(out).getroot().get("failures") == "0"
+
+
+def test_junit_write_error_is_exit_2(tmp_path, capsys):
+    assert bag_diff.main([str(BASE), str(BASE), "--junit", str(tmp_path / "missing_dir" / "r.xml")]) == 2
+    assert "error:" in capsys.readouterr().err
+
+
+def test_demo_needs_no_files(capsys):
+    assert bag_diff.main(["--demo"]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL missing  /cmd_vel" in out and "5 of 12 checks failed" in out
+
+
+def test_demo_cannot_be_mixed_with_bags():
+    with pytest.raises(SystemExit):
+        bag_diff.main(["--demo", str(BASE), str(BAD)])
+    with pytest.raises(SystemExit):
+        bag_diff.main([str(BASE)])
+    with pytest.raises(SystemExit):
+        bag_diff.main([])
+
+
+def test_every_failed_check_says_why_and_how_to_fix(capsys):
+    assert bag_diff.main([str(BASE), str(BAD), "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    for c in report["checks"]:
+        assert ("why" in c and "fix" in c) == (not c["ok"])
+    assert bag_diff.main([str(BASE), str(BAD)]) == 1
+    out = capsys.readouterr().out
+    assert out.count("why:") == out.count("fix:") == 5
+
+
+def test_errors_say_what_to_do_next(tmp_path, capsys):
+    bad = tmp_path / "empty.db3"
+    bad.write_bytes(b"")
+    for path in (tmp_path / "missing.mcap", tmp_path, bad):
+        assert bag_diff.main([str(path), str(path)]) == 2
+        err = capsys.readouterr().err
+        assert err.startswith("error:") and "hint:" in err and "--demo" in err
+        assert "Traceback" not in err
+    assert "no such table" not in err or "not a readable rosbag2" in err

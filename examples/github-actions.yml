@@ -1,0 +1,32 @@
+# Copy to .github/workflows/bag_diff.yml in your repository.
+# Compares a golden bag stored in the repo (or fetched in an earlier step) with a freshly recorded one.
+name: bag regression
+
+on: [pull_request]
+
+jobs:
+  bag-diff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "bag-diff[compressed] @ git+https://github.com/darshmenon/bag_diff.git"
+      # Replace this step with whatever records results/nav.mcap from your stack.
+      - run: ./scripts/record_run.sh results/nav.mcap
+      - name: Compare with the golden bag
+        run: |
+          status=0
+          bag_diff golden/nav.mcap results/nav.mcap \
+            --ignore '/rosout' --tolerance '/camera/*=25' \
+            --junit bag_diff.xml > report.txt || status=$?
+          cat report.txt
+          { echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bag-diff-report
+          path: bag_diff.xml

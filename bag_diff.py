@@ -23,6 +23,28 @@ class BagError(Exception):
     pass
 
 
+HINT = ("Pass a rosbag2 .db3 or .mcap file, or the bag directory that `ros2 bag record` wrote, "
+        "or run `bag_diff --demo` to see an example without any bag.")
+
+# why a failed check matters and what to do about it
+HELP = {
+    "missing": ("a topic the known-good run published is silent now, so whatever consumes it gets nothing",
+                "check that the publishing node started and that the topic was recorded; use --ignore if it is meant to be gone"),
+    "type": ("consumers decode with the old message type and will fail or misread the data",
+             "revert the message type change, or record a new baseline if the change is intended"),
+    "count": ("the run produced noticeably fewer or more messages, so a node dropped data, stalled or ran a different scenario",
+              "compare run length and scenario, then look for dropped frames or CPU load; widen --count-tol or --tolerance TOPIC=PERCENT if intended"),
+    "rate": ("the publishing frequency changed, usually from load or a changed timer, which affects filters and control loops",
+             "check CPU load and timer settings of the publisher; widen --rate-tol or --tolerance TOPIC=PERCENT if intended"),
+    "gap": ("a long silence is a stall or dropout, even when the average rate still looks fine",
+            "look at what ran in that window (logs, CPU, disk); raise --gap-factor or --min-gap for bursty topics"),
+    "tf": ("a transform that existed in the baseline is gone, so lookups through it fail",
+           "check the node that broadcasts this transform and its parent frame"),
+    "tf_jump": ("the pose jumps more often than before, a sign of localization or odometry glitches",
+                "inspect the pose source around the jump; raise --jump-translation or --jump-rotation if the jumps are expected"),
+}
+
+
 class Bag:
     def __init__(self):
         self.types = {}
@@ -104,7 +126,7 @@ def read_sqlite(path, bag):
         finally:
             db.close()
     except sqlite3.Error as exc:
-        raise BagError(f"{path}: {exc}")
+        raise BagError(f"{path}: not a readable rosbag2 sqlite3 database ({exc})")
 
 
 def decompress(compression, data, size):
@@ -295,7 +317,10 @@ def compare(base, cand, rate_tol=0.1, count_tol=0.1, gap_factor=2.0, min_gap=0.0
 
 
     def check(name, subject, ok, detail):
-        checks.append({"check": name, "subject": subject, "ok": ok, "detail": detail})
+        entry = {"check": name, "subject": subject, "ok": ok, "detail": detail}
+        if not ok and name in HELP:
+            entry["why"], entry["fix"] = HELP[name]
+        checks.append(entry)
 
     def wanted(topic):
         return not (ignore and re.search(ignore, topic))
@@ -363,6 +388,8 @@ def format_report(report, verbose=False):
         if verbose or not c["ok"]:
             status = "ok  " if c["ok"] else "FAIL"
             lines.append(f"{status} {c['check']:<8} {c['subject']}: {c['detail']}")
+            if "why" in c:
+                lines += [f"     why: {c['why']}", f"     fix: {c['fix']}"]
     for topic in report["new_topics"]:
         lines.append(f"note new      {topic}: not in baseline")
     failed = sum(not c["ok"] for c in report["checks"])
@@ -371,10 +398,34 @@ def format_report(report, verbose=False):
     return "\n".join(lines)
 
 
+def junit_xml(report):
+    """The report as JUnit XML: one test case per check, so CI shows each failed check on its own."""
+    import xml.etree.ElementTree as ET
+    checks = report["checks"]
+    failed = sum(not c["ok"] for c in checks)
+    suite = ET.Element("testsuite", name="bag_diff", tests=str(len(checks)), failures=str(failed))
+    for c in checks:
+        case = ET.SubElement(suite, "testcase", classname=c["check"], name=str(c["subject"]))
+        if not c["ok"]:
+            fail = ET.SubElement(case, "failure", message=c["detail"])
+            fail.text = f"{c['check']} {c['subject']}: {c['detail']}"
+            if "why" in c:
+                fail.text += f"\nwhy: {c['why']}\nfix: {c['fix']}"
+    return ET.tostring(suite, encoding="unicode", xml_declaration=False)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("baseline", help="known-good bag (directory, .db3 or .mcap)")
-    parser.add_argument("candidate", help="bag to check")
+    parser = argparse.ArgumentParser(
+        prog="bag_diff", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  bag_diff --demo                          try it without any bag, on built-in sample bags
+  bag_diff golden/nav.mcap new/nav.mcap    compare a known-good bag with a new one
+  bag_diff a.db3 b.db3 --junit r.xml       also write a JUnit report for CI
+
+exit codes: 0 pass, 1 regression found, 2 a bag could not be read or compared""")
+    parser.add_argument("baseline", nargs="?", help="known-good bag (directory, .db3 or .mcap)")
+    parser.add_argument("candidate", nargs="?", help="bag to check")
+    parser.add_argument("--demo", action="store_true", help="compare built-in sample bags (no bag or ROS needed)")
     parser.add_argument("--rate-tol", type=float, default=0.1, help="allowed rate change, fraction")
     parser.add_argument("--count-tol", type=float, default=0.1, help="allowed count change, fraction")
     parser.add_argument("--gap-factor", type=float, default=2.0, help="allowed max-gap growth")
@@ -385,17 +436,41 @@ def main(argv=None):
                         default=[], help="count and rate tolerance for one topic (glob ok), repeatable")
     parser.add_argument("--ignore", metavar="REGEX", help="skip topics matching this")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
+    parser.add_argument("--junit", metavar="FILE", help="also write the report as JUnit XML to FILE")
     parser.add_argument("-v", "--verbose", action="store_true", help="also list passing checks")
     args = vars(parser.parse_args(argv))
+    demo = args.pop("demo")
+    if demo == bool(args["baseline"] or args["candidate"]):
+        parser.error("give a baseline and a candidate bag, or --demo and nothing else")
+    if not demo and not (args["baseline"] and args["candidate"]):
+        parser.error("both a baseline and a candidate bag are needed")
     args["tolerance"] = dict(args["tolerance"])
-    as_json, verbose = args.pop("json"), args.pop("verbose")
+    as_json, verbose, junit = args.pop("json"), args.pop("verbose"), args.pop("junit")
     try:
-        base = read_bag(args.pop("baseline"))
-        cand = read_bag(args.pop("candidate"))
+        if demo:
+            import tempfile
+            import make_samples
+            with tempfile.TemporaryDirectory() as tmp:
+                make_samples.write_mcap(Path(tmp) / "baseline.mcap", make_samples.messages())
+                make_samples.write_sqlite(Path(tmp) / "regressed.db3", make_samples.messages(regressed=True))
+                base, cand = read_bag(Path(tmp) / "baseline.mcap"), read_bag(Path(tmp) / "regressed.db3")
+            args.pop("baseline"), args.pop("candidate")
+        else:
+            base = read_bag(args.pop("baseline"))
+            cand = read_bag(args.pop("candidate"))
         report = compare(base, cand, **args)
     except (BagError, OSError, re.error) as exc:
         print(f"error: {exc}", file=sys.stderr)
+        if not isinstance(exc, re.error):
+            print(f"hint: {HINT}", file=sys.stderr)
         return 2
+    if junit:
+        try:
+            with open(junit, "w", encoding="utf-8") as handle:
+                handle.write('<?xml version="1.0" encoding="UTF-8"?>\n' + junit_xml(report) + "\n")
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     print(json.dumps(report, indent=2) if as_json else format_report(report, verbose))
     return 0 if report["passed"] else 1
 

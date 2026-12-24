@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bag-diff"
+version = "0.1.0"
+description = "Regression check for ROS 2 bags: compare a known-good recording with a new one"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "Apache-2.0"}
+
+[project.optional-dependencies]
+compressed = ["zstandard", "lz4"]
+
+[project.scripts]
+bag_diff = "bag_diff:main"
+
+[tool.setuptools]
+py-modules = ["bag_diff", "make_samples"]
