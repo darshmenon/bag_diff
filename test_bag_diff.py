@@ -258,3 +258,74 @@ def test_serve_stays_inside_root_and_checks_host(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _read_csv(path):
+    import csv
+    with open(path, newline="", encoding="utf-8") as handle:
+        rows = list(csv.reader(handle))
+    return rows[0], [[float(v) for v in row] for row in rows[1:]]
+
+
+def test_csv_has_a_time_axis_and_a_rate_per_topic_and_run(tmp_path, capsys):
+    out = tmp_path / "rate.csv"
+    assert bag_diff.main([str(BASE), str(BAD), "--csv", str(out)]) == 1
+    header, rows = _read_csv(out)
+    assert header[0] == "time"
+    assert {"/scan/baseline_hz", "/scan/candidate_hz", "/cmd_vel/candidate_hz", "/tf/baseline_hz"} <= set(header)
+    assert all(len(row) == len(header) for row in rows)
+    times = [row[0] for row in rows]
+    assert times == sorted(times) and times[0] == 0.0
+    col = {name: i for i, name in enumerate(header)}
+    base_scan = sum(row[col["/scan/baseline_hz"]] for row in rows)
+    cand_scan = sum(row[col["/scan/candidate_hz"]] for row in rows)
+    assert base_scan == 100 and cand_scan < base_scan          # 100 baseline scans; the regression drops some
+    assert sum(row[col["/cmd_vel/candidate_hz"]] for row in rows) == 0   # /cmd_vel is silent in the candidate
+
+
+def test_csv_bin_and_ignore_options(tmp_path):
+    out = tmp_path / "r.csv"
+    assert bag_diff.main([str(BASE), str(BAD), "--csv", str(out), "--csv-bin", "2", "--ignore", "^/tf"]) == 1
+    header, rows = _read_csv(out)
+    assert not any(name.startswith("/tf") for name in header)
+    assert [row[0] for row in rows][:3] == [0.0, 2.0, 4.0]
+    assert sum(row[header.index("/odom/baseline_hz")] * 2 for row in rows) == 200
+
+
+def test_csv_rejects_a_bad_bin_and_a_bad_path(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        bag_diff.main([str(BASE), str(BAD), "--csv", str(tmp_path / "x.csv"), "--csv-bin", "0"])
+    assert bag_diff.main([str(BASE), str(BAD), "--csv", str(tmp_path / "no" / "x.csv")]) == 2
+    assert "error:" in capsys.readouterr().err
+
+
+def test_html_report_survives_zero_gap_limit():
+    report = {"passed": False, "new_topics": [], "checks": [
+        {"check": "gap", "subject": "/z", "ok": False, "detail": "d", "value": 0.2, "limit": 0.0},
+        {"check": "gap", "subject": "/y", "ok": True, "detail": "d", "value": 0.0, "limit": 0.0}]}
+    assert "Longest silence" in bag_diff.html_report(report)
+
+
+def test_serve_survives_odd_requests(tmp_path):
+    import http.client
+    import threading
+    (tmp_path / "a.mcap").write_bytes(b"")
+    server, _ = bag_diff.make_server(tmp_path, 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def call(method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=3)
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        return resp.status, resp.read().decode()
+    js = {"Content-Type": "application/json"}
+    try:
+        assert "error" in call("GET", "/api/ls?path=a%00b")[1]
+        for body in ('["x"]', '{}', '{"baseline":null,"candidate":"a.mcap"}', '{"baseline":["x"],"candidate":1}'):
+            status, text = call("POST", "/api/compare", body, js)
+            assert status == 200 and "error" in text
+        assert call("POST", "/api/compare", "{}", {"Content-Type": "text/plain;x=json"})[0] == 403
+        assert "too large" in call("POST", "/api/compare", "{}", {**js, "Content-Length": "-1"})[1]
+    finally:
+        server.shutdown()
+        server.server_close()

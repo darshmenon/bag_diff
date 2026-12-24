@@ -474,12 +474,15 @@ def html_report(report, title="bag_diff report"):
     change_panel("count", "Message count versus baseline", "Shaded band = allowed change; the line is the baseline.")
     change_panel("rate", "Publish rate versus baseline", "Shaded band = allowed change; the line is the baseline.")
 
-    gaps = sorted((c for c in checks if c["check"] == "gap" and "value" in c), key=lambda c: (c["ok"], -c["value"] / c["limit"]))
+    def gap_ratio(c):
+        return c["value"] / c["limit"] if c["limit"] else (math.inf if c["value"] > 0 else 0.0)
+
+    gaps = sorted((c for c in checks if c["check"] == "gap" and "value" in c), key=lambda c: (c["ok"], -gap_ratio(c)))
     if gaps:
-        top = min(4.0, max(1.25, max(c["value"] / c["limit"] for c in gaps)))
+        top = min(4.0, max(1.25, max(gap_ratio(c) for c in gaps)))
         parts.append('<section class="card"><h2>Longest silence versus its limit</h2><p class="sub">The dark line is the limit for that topic; a bar past it is a stall or dropout.</p>')
         for c in gaps:
-            ratio = c["value"] / c["limit"]
+            ratio = gap_ratio(c)
             cls = "bar gap" + ("" if c["ok"] else " fail")
             tag = '<span class="tag">✓ ok</span>' if c["ok"] else '<span class="tag fail">✕ fail</span>'
             parts.append(
@@ -607,22 +610,27 @@ def make_server(root, port):
                 parent = str(folder.parent.relative_to(root)) if folder != root else ""
                 self.reply(200, json.dumps({"root": root.name, "path": "" if folder == root else str(folder.relative_to(root)),
                                             "parent": "" if parent == "." else parent, "entries": entries}), "application/json")
-            except (BagError, OSError) as exc:
+            except (BagError, OSError, ValueError, TypeError) as exc:
                 self.reply(200, json.dumps({"error": str(exc)}), "application/json")
 
         def do_POST(self):
-            if not self.local() or self.path != "/api/compare" or "json" not in (self.headers.get("Content-Type") or ""):
+            kind = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if not self.local() or self.path != "/api/compare" or kind != "application/json":
                 return self.reply(403, json.dumps({"error": "forbidden"}), "application/json")
             try:
                 size = int(self.headers.get("Content-Length") or 0)
-                if size > 10000:
+                if not 0 <= size <= 10000:
                     raise BagError("request too large")
                 body = json.loads(self.rfile.read(size) or b"{}")
+                if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in ("baseline", "candidate")):
+                    raise ValueError("send JSON with string fields baseline and candidate")
                 base, cand = read_bag(inside(body["baseline"])), read_bag(inside(body["candidate"]))
                 report = compare(base, cand)
                 self.reply(200, json.dumps({"html": html_report(report, "bag_diff: %s vs %s" % (body["baseline"], body["candidate"]))}), "application/json")
-            except (BagError, OSError, KeyError, ValueError) as exc:
+            except (BagError, OSError, KeyError, ValueError, TypeError) as exc:
                 self.reply(200, json.dumps({"error": f"{exc}. {HINT}" if isinstance(exc, BagError) else str(exc)}), "application/json")
+            except Exception as exc:
+                self.reply(200, json.dumps({"error": f"unexpected error: {type(exc).__name__}: {exc}"}), "application/json")
 
     return http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler), root
 
@@ -641,6 +649,33 @@ def serve(root, port, open_browser=True):
     finally:
         server.server_close()
     return 0
+
+
+def rate_csv(base, cand, bin_s=1.0, ignore=None):
+    """Message rate over time for every topic, baseline and candidate side by side, as CSV text.
+
+    One row per bin of `bin_s` seconds; time is seconds from each bag's own first message, so two runs line up.
+    Columns: time, then <topic>/baseline_hz and <topic>/candidate_hz. Open it in PlotJuggler (File > Import data,
+    pick the `time` column) or any spreadsheet; a rate that sags in the candidate is the regression."""
+    import io
+    skip = re.compile(ignore) if ignore else None
+    topics = sorted(t for t in set(base.stamps) | set(cand.stamps) if not (skip and skip.search(t)))
+    starts = {id(b): min((s[0] for s in b.stamps.values() if s), default=0) for b in (base, cand)}
+    spans = [(max(s) - starts[id(b)]) / 1e9 for b in (base, cand) for s in b.stamps.values() if s]
+    bins = int(max(spans, default=0) // bin_s) + 1
+
+    def counts(bag, topic):
+        out = [0] * bins
+        for ns in bag.stamps.get(topic, ()):
+            out[min(int((ns - starts[id(bag)]) / 1e9 // bin_s), bins - 1)] += 1
+        return out
+
+    columns = [(f"{t}/{name}_hz", counts(bag, t)) for t in topics for name, bag in (("baseline", base), ("candidate", cand))]
+    out = io.StringIO()
+    out.write(",".join(["time"] + [c[0] for c in columns]) + "\n")
+    for i in range(bins):
+        out.write(",".join([f"{i * bin_s:g}"] + [f"{c[1][i] / bin_s:g}" for c in columns]) + "\n")
+    return out.getvalue()
 
 
 def junit_xml(report):
@@ -687,6 +722,9 @@ exit codes: 0 pass, 1 regression found, 2 a bag could not be read or compared"""
                         help="open a local web page to click-pick two bags under FOLDER (default: here) and see the report")
     parser.add_argument("--port", type=int, default=8765, help="port for --serve (default 8765, 0 picks a free one)")
     parser.add_argument("--html", metavar="FILE", help="also write a self-contained HTML report with charts to FILE")
+    parser.add_argument("--csv", metavar="FILE",
+                        help="also write message rate over time per topic, baseline and candidate, as CSV (opens in PlotJuggler)")
+    parser.add_argument("--csv-bin", type=float, default=1.0, metavar="SECONDS", help="bin length for --csv (default 1)")
     parser.add_argument("--junit", metavar="FILE", help="also write the report as JUnit XML to FILE")
     parser.add_argument("-v", "--verbose", action="store_true", help="also list passing checks")
     args = vars(parser.parse_args(argv))
@@ -704,6 +742,9 @@ exit codes: 0 pass, 1 regression found, 2 a bag could not be read or compared"""
         parser.error("both a baseline and a candidate bag are needed")
     args["tolerance"] = dict(args["tolerance"])
     as_json, verbose, junit, html_out = args.pop("json"), args.pop("verbose"), args.pop("junit"), args.pop("html")
+    csv_out, csv_bin = args.pop("csv"), args.pop("csv_bin")
+    if csv_bin <= 0:
+        parser.error("--csv-bin must be above zero")
     try:
         if demo:
             import tempfile
@@ -717,6 +758,7 @@ exit codes: 0 pass, 1 regression found, 2 a bag could not be read or compared"""
             base = read_bag(args.pop("baseline"))
             cand = read_bag(args.pop("candidate"))
         report = compare(base, cand, **args)
+        csv_text = rate_csv(base, cand, csv_bin, args.get("ignore")) if csv_out else None
     except (BagError, OSError, re.error) as exc:
         print(f"error: {exc}", file=sys.stderr)
         if not isinstance(exc, re.error):
@@ -726,6 +768,13 @@ exit codes: 0 pass, 1 regression found, 2 a bag could not be read or compared"""
         try:
             with open(junit, "w", encoding="utf-8") as handle:
                 handle.write('<?xml version="1.0" encoding="UTF-8"?>\n' + junit_xml(report) + "\n")
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    if csv_out:
+        try:
+            with open(csv_out, "w", encoding="utf-8", newline="") as handle:
+                handle.write(csv_text)
         except OSError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2

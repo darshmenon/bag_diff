@@ -4,6 +4,10 @@ Regression check for ROS 2 bags. Compare a known-good recording with a new one a
 
 Reads rosbag2 sqlite3 (`.db3`) and MCAP, including file-compressed `.zstd` bags, as single files or bag directories. Needs Python 3.8+ and no ROS install.
 
+## Checked on real data
+
+Only two real bags were available on the development machine, and they are different scenarios (140 s and 692 s), so they are not a valid before/after pair and no regression is claimed. Reading their raw timestamps did show what `ros2 bag info` does not: the longer bag has a 0.35 s silence on `/odom`, `/tf` and `/clock` (largest gap in the shorter one: 0.03 s on `/odom`, 0.05 s on `/tf`). `ros2 bag info` reports only message counts and duration for both. A real regression needs two recordings of the same scenario; point `bag_diff` at those.
+
 ## Install and first run
 
 ```bash
@@ -52,6 +56,22 @@ bag_diff --serve ~/bags                          # local web page: click a basel
 ```
 
 The report shows each topic's change from the baseline against the allowed band, the longest silence against its limit, and every failure with why it matters and how to fix it. Failures carry a label and a mark, not only a colour, and there is a table of every check. `--serve` listens on 127.0.0.1 only, stays inside the folder you give it and does not upload anything.
+
+## Plot the rates in PlotJuggler
+
+```bash
+bag_diff good.mcap new.mcap --csv rates.csv      # message rate over time, baseline and candidate side by side
+```
+
+`rates.csv` has one row per second (`--csv-bin 0.5` changes that) and two columns per topic, `<topic>/baseline_hz` and `<topic>/candidate_hz`. Time is seconds from each bag's own first message, so the two runs line up. The demo bags give:
+
+```
+time,/cmd_vel/baseline_hz,/cmd_vel/candidate_hz,/odom/baseline_hz,/odom/candidate_hz,/scan/baseline_hz,/scan/candidate_hz,...
+0,10,0,20,20,10,9,...
+1,10,0,20,20,10,8,...
+```
+
+In PlotJuggler choose Import data, pick `rates.csv` and `time` as the time column, then drag `/scan/baseline_hz` and `/scan/candidate_hz` onto one plot: the candidate sags where the scan dropped out, and `/cmd_vel/candidate_hz` sits at zero. Any spreadsheet opens the file too. I checked the file by reading it back and testing its columns and values; I have not opened it in the PlotJuggler window itself because it is not installed here.
 
 ## Why this and not ros2 bag info or rqt_bag
 
