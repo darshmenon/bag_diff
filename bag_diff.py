@@ -3,6 +3,7 @@
 
 import argparse
 import fnmatch
+import html
 import json
 import math
 import re
@@ -316,8 +317,8 @@ def compare(base, cand, rate_tol=0.1, count_tol=0.1, gap_factor=2.0, min_gap=0.0
         return count_tol, rate_tol
 
 
-    def check(name, subject, ok, detail):
-        entry = {"check": name, "subject": subject, "ok": ok, "detail": detail}
+    def check(name, subject, ok, detail, **numbers):
+        entry = {"check": name, "subject": subject, "ok": ok, "detail": detail, **numbers}
         if not ok and name in HELP:
             entry["why"], entry["fix"] = HELP[name]
         checks.append(entry)
@@ -341,7 +342,7 @@ def compare(base, cand, rate_tol=0.1, count_tol=0.1, gap_factor=2.0, min_gap=0.0
         a, b = topic_stats(base.stamps[topic]), topic_stats(cand.stamps[topic])
         change = (b["count"] - a["count"]) / a["count"]
         check("count", topic, abs(change) <= topic_count_tol,
-              f"{a['count']} -> {b['count']} ({change:+.1%})")
+              f"{a['count']} -> {b['count']} ({change:+.1%})", change=change, tol=topic_count_tol)
         if topic in STATIC_TOPICS or a["rate"] is None:
             continue
         if b["rate"] is None:
@@ -349,10 +350,11 @@ def compare(base, cand, rate_tol=0.1, count_tol=0.1, gap_factor=2.0, min_gap=0.0
             continue
         change = (b["rate"] - a["rate"]) / a["rate"]
         check("rate", topic, abs(change) <= topic_rate_tol,
-              f"{a['rate']:.2f} -> {b['rate']:.2f} Hz ({change:+.1%})")
+              f"{a['rate']:.2f} -> {b['rate']:.2f} Hz ({change:+.1%})", change=change, tol=topic_rate_tol)
         limit = max(a["max_gap"] * gap_factor, min_gap)
         check("gap", topic, b["max_gap"] <= limit,
-              f"max {a['max_gap']:.3f} -> {b['max_gap']:.3f} s (limit {limit:.3f} s)")
+              f"max {a['max_gap']:.3f} -> {b['max_gap']:.3f} s (limit {limit:.3f} s)",
+              value=b["max_gap"], limit=limit)
 
     for pair in sorted(set(base.tf) | set(cand.tf)):
         name = f"{pair[0]} -> {pair[1]}"
@@ -398,6 +400,249 @@ def format_report(report, verbose=False):
     return "\n".join(lines)
 
 
+HTML_STYLE = """
+:root{color-scheme:light;--surface:#fcfcfb;--page:#f9f9f7;--ink:#0b0b0b;--ink2:#52514e;--muted:#898781;
+--grid:#e1e0d9;--axis:#c3c2b7;--series:#2a78d6;--critical:#d03b3b;--good-text:#006300;--band:rgba(11,11,11,.07)}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])){color-scheme:dark;--surface:#1a1a19;--page:#0d0d0d;
+--ink:#f0efec;--ink2:#c3c2b7;--grid:#2c2c2a;--axis:#383835;--series:#3987e5;--critical:#e66767;--good-text:#0ca30c;--band:rgba(255,255,255,.08)}}
+:root[data-theme="dark"]{color-scheme:dark;--surface:#1a1a19;--page:#0d0d0d;--ink:#f0efec;--ink2:#c3c2b7;--grid:#2c2c2a;
+--axis:#383835;--series:#3987e5;--critical:#e66767;--good-text:#0ca30c;--band:rgba(255,255,255,.08)}
+*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:920px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:0 0 2px}
+.card{background:var(--surface);border:1px solid var(--grid);border-radius:10px;padding:16px;margin:16px 0}
+.sub{color:var(--ink2);margin:0 0 12px;font-size:13px}
+.banner{display:flex;gap:10px;align-items:center;font-size:18px;font-weight:600}
+.icon{display:inline-flex;width:26px;height:26px;border-radius:50%;align-items:center;justify-content:center;font-size:15px;color:#fff;background:var(--critical)}
+.icon.ok{background:#0ca30c}
+.row{display:grid;grid-template-columns:minmax(120px,210px) 1fr minmax(120px,170px);gap:10px;align-items:center;padding:4px 0;border-top:1px solid var(--grid)}
+.row:first-of-type{border-top:0}
+.name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.track{position:relative;height:16px}
+.band{position:absolute;top:0;bottom:0;background:var(--band)}
+.zero,.lim{position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--axis)}
+.lim{background:var(--ink2)}
+.bar{position:absolute;top:3px;height:10px;background:var(--series);border-radius:0 4px 4px 0}
+.bar.neg{border-radius:4px 0 0 4px}.bar.gap{border-radius:0 4px 4px 0}
+.bar.fail{background:var(--critical)}
+.val{font-size:12px;color:var(--ink);white-space:nowrap}.val b{color:var(--critical)}
+.tag{font-weight:600;color:var(--good-text)}.tag.fail{color:var(--critical)}
+.finding{border-top:1px solid var(--grid);padding:10px 0}.finding:first-of-type{border-top:0}
+.finding code{font-size:12px;background:var(--band);padding:1px 5px;border-radius:4px}
+.why,.fix{margin:2px 0 0;color:var(--ink2);font-size:13px}.fix b,.why b{color:var(--ink)}
+table{border-collapse:collapse;width:100%;font-size:12px}th,td{text-align:left;padding:4px 8px;border-top:1px solid var(--grid)}
+summary{cursor:pointer;color:var(--ink2)}
+@media (max-width:560px){.row{grid-template-columns:1fr;gap:2px}}
+"""
+
+
+def html_report(report, title="bag_diff report"):
+    """The report as one self-contained HTML page: change-versus-baseline bars with the allowed band,
+    gap-versus-limit bars, each failure with its why and fix, and a table of every check."""
+    esc = html.escape
+    checks = report["checks"]
+    failed = [c for c in checks if not c["ok"]]
+    parts = [f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+             f"<title>{esc(title)}</title><style>{HTML_STYLE}</style></head><body><main><h1>{esc(title)}</h1>"]
+    mark, word = ("✓", "PASS") if report["passed"] else ("✕", "FAIL")
+    parts.append(f'<div class="card"><div class="banner"><span class="icon{" ok" if report["passed"] else ""}" aria-hidden="true">{mark}</span>'
+                 f"<span>{word}: {len(failed)} of {len(checks)} checks failed</span></div>")
+    if report["new_topics"]:
+        parts.append(f'<p class="sub">New in the candidate, not in the baseline: {esc(", ".join(report["new_topics"]))}</p>')
+    parts.append("</div>")
+
+    def change_panel(kind, heading, note):
+        rows = sorted((c for c in checks if c["check"] == kind and "change" in c), key=lambda c: (c["ok"], -abs(c["change"])))
+        if not rows:
+            return
+        span = max([0.25] + [min(abs(c["change"]), 1.0) for c in rows] + [c["tol"] * 1.3 for c in rows])
+        parts.append(f'<section class="card"><h2>{heading}</h2><p class="sub">{note} Bars are capped at ±100%; the printed value is exact.</p>')
+        for c in rows:
+            shown = max(-1.0, min(1.0, c["change"]))
+            width = abs(shown) / span * 50
+            left = 50 if shown >= 0 else 50 - width
+            band = c["tol"] / span * 50
+            cls = ("bar" + (" neg" if shown < 0 else "") + ("" if c["ok"] else " fail"))
+            tag = '<span class="tag">✓ ok</span>' if c["ok"] else '<span class="tag fail">✕ fail</span>'
+            parts.append(
+                f'<div class="row" title="{esc(c["subject"])}: {esc(c["detail"])}"><div class="name">{esc(c["subject"])}</div>'
+                f'<div class="track"><div class="band" style="left:{50 - band:.2f}%;width:{2 * band:.2f}%"></div><div class="zero" style="left:50%"></div>'
+                f'<div class="{cls}" style="left:{left:.2f}%;width:{max(width, 0.4):.2f}%"></div></div>'
+                f'<div class="val">{c["change"]:+.1%} {tag}</div></div>')
+        parts.append("</section>")
+
+    change_panel("count", "Message count versus baseline", "Shaded band = allowed change; the line is the baseline.")
+    change_panel("rate", "Publish rate versus baseline", "Shaded band = allowed change; the line is the baseline.")
+
+    gaps = sorted((c for c in checks if c["check"] == "gap" and "value" in c), key=lambda c: (c["ok"], -c["value"] / c["limit"]))
+    if gaps:
+        top = min(4.0, max(1.25, max(c["value"] / c["limit"] for c in gaps)))
+        parts.append('<section class="card"><h2>Longest silence versus its limit</h2><p class="sub">The dark line is the limit for that topic; a bar past it is a stall or dropout.</p>')
+        for c in gaps:
+            ratio = c["value"] / c["limit"]
+            cls = "bar gap" + ("" if c["ok"] else " fail")
+            tag = '<span class="tag">✓ ok</span>' if c["ok"] else '<span class="tag fail">✕ fail</span>'
+            parts.append(
+                f'<div class="row" title="{esc(c["subject"])}: {esc(c["detail"])}"><div class="name">{esc(c["subject"])}</div>'
+                f'<div class="track"><div class="{cls}" style="left:0;width:{max(min(ratio, top) / top * 100, 0.4):.2f}%"></div>'
+                f'<div class="lim" style="left:{1 / top * 100:.2f}%"></div></div>'
+                f'<div class="val">{c["value"]:.3f} s of {c["limit"]:.3f} s {tag}</div></div>')
+        parts.append("</section>")
+
+    if failed:
+        parts.append('<section class="card"><h2>What failed, why it matters, how to fix it</h2>')
+        for c in failed:
+            parts.append(f'<div class="finding"><div><code>{esc(c["check"])}</code> <b>{esc(str(c["subject"]))}</b>: {esc(c["detail"])}</div>')
+            if "why" in c:
+                parts.append(f'<p class="why"><b>Why:</b> {esc(c["why"])}</p><p class="fix"><b>Fix:</b> {esc(c["fix"])}</p>')
+            parts.append("</div>")
+        parts.append("</section>")
+
+    parts.append('<section class="card"><details><summary>Table of every check</summary><table><tr><th>Result</th><th>Check</th><th>Subject</th><th>Detail</th></tr>')
+    for c in checks:
+        parts.append(f'<tr><td>{"✓ ok" if c["ok"] else "✕ fail"}</td><td>{esc(c["check"])}</td><td>{esc(str(c["subject"]))}</td><td>{esc(c["detail"])}</td></tr>')
+    parts.append("</table></details></section></main></body></html>")
+    return "".join(parts)
+
+
+SERVE_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>bag_diff</title><style>""" + HTML_STYLE + """
+.grid{display:grid;grid-template-columns:minmax(260px,340px) 1fr;gap:16px;align-items:start}
+@media (max-width:760px){.grid{grid-template-columns:1fr}}
+.crumb{font-size:12px;color:var(--ink2);word-break:break-all;margin:0 0 8px}
+.item{display:flex;gap:6px;align-items:center;padding:5px 0;border-top:1px solid var(--grid)}
+.item:first-child{border-top:0}.item .n{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+button{font:inherit;border:1px solid var(--axis);background:var(--surface);color:var(--ink);border-radius:6px;padding:3px 9px;cursor:pointer}
+button.on{background:var(--series);color:#fff;border-color:var(--series)}button.go{background:var(--series);color:#fff;border-color:var(--series);padding:7px 16px;font-weight:600}
+button:disabled{opacity:.45;cursor:default}
+.slot{font-size:13px;margin:4px 0;word-break:break-all}.slot b{display:inline-block;width:78px}
+iframe{width:100%;height:78vh;border:1px solid var(--grid);border-radius:10px;background:var(--surface)}
+.msg{color:var(--critical);font-size:13px}
+</style></head><body><main><h1>bag_diff</h1><p class="sub">Click a folder to open it. Mark one bag as the baseline and one as the candidate, then compare. Runs only on this computer.</p>
+<div class="grid"><div class="card"><div class="crumb" id="crumb"></div><div id="list"></div></div>
+<div><div class="card"><div class="slot"><b>Baseline</b><span id="sb">none chosen</span></div><div class="slot"><b>Candidate</b><span id="sc">none chosen</span></div>
+<p style="margin:10px 0 0"><button class="go" id="go" disabled>Compare</button> <span class="msg" id="msg"></span></p></div>
+<iframe id="out" title="report" hidden></iframe></div></div></main>
+<script>
+let cur="",base=null,cand=null;const $=i=>document.getElementById(i);
+function esc(t){return t.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+async function ls(p){const r=await fetch("/api/ls?path="+encodeURIComponent(p));const d=await r.json();if(d.error){$("msg").textContent=d.error;return}
+cur=d.path;$("crumb").textContent=d.root+(d.path?"/"+d.path:"");let h="";
+if(d.path)h+='<div class="item"><span class="n" data-d="'+esc(d.parent)+'">⬑ up</span></div>';
+d.entries.forEach(e=>{const rel=(d.path?d.path+"/":"")+e.name;
+if(e.bag)h+='<div class="item"><span class="n" title="'+esc(rel)+'">▣ '+esc(e.name)+'</span><button data-b="'+esc(rel)+'">Baseline</button><button data-c="'+esc(rel)+'">Candidate</button></div>';
+else h+='<div class="item"><span class="n" data-d="'+esc(rel)+'">▸ '+esc(e.name)+'</span></div>'});
+if(!d.entries.length)h+='<p class="sub">Nothing here.</p>';$("list").innerHTML=h;paint()}
+function paint(){$("sb").textContent=base||"none chosen";$("sc").textContent=cand||"none chosen";$("go").disabled=!(base&&cand);
+document.querySelectorAll("[data-b]").forEach(b=>b.classList.toggle("on",b.dataset.b===base));
+document.querySelectorAll("[data-c]").forEach(b=>b.classList.toggle("on",b.dataset.c===cand))}
+$("list").addEventListener("click",e=>{const t=e.target;if(t.dataset.d!==undefined)ls(t.dataset.d);else if(t.dataset.b){base=t.dataset.b;paint()}else if(t.dataset.c){cand=t.dataset.c;paint()}});
+$("go").onclick=async()=>{$("msg").textContent="Comparing...";$("go").disabled=true;
+const r=await fetch("/api/compare",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({baseline:base,candidate:cand})});
+const d=await r.json();$("go").disabled=false;if(d.error){$("msg").textContent=d.error;return}$("msg").textContent="";$("out").hidden=false;$("out").srcdoc=d.html};
+ls("");
+</script></body></html>"""
+
+
+def is_bag(path):
+    if path.is_dir():
+        return (path / "metadata.yaml").exists() or any(path.glob("*.db3")) or any(path.glob("*.mcap"))
+    return path.suffix in (".db3", ".mcap")
+
+
+def make_server(root, port):
+    """The local page's server: browse folders under root, click a baseline and a candidate bag, see the report.
+    It listens on 127.0.0.1 only, never leaves root, and rejects requests whose Host is not localhost."""
+    import http.server
+    import urllib.parse
+    root = Path(root).resolve()
+
+    def inside(rel):
+        path = (root / rel).resolve()
+        if path != root and root not in path.parents:
+            raise BagError("that path is outside the folder bag_diff was started in")
+        return path
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, code, body, kind):
+            data = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", kind + "; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def local(self):
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+            if host not in ("127.0.0.1", "localhost"):
+                self.reply(403, json.dumps({"error": "forbidden host"}), "application/json")
+                return False
+            return True
+
+        def do_GET(self):
+            if not self.local():
+                return
+            url = urllib.parse.urlparse(self.path)
+            if url.path == "/":
+                return self.reply(200, SERVE_PAGE, "text/html")
+            if url.path != "/api/ls":
+                return self.reply(404, json.dumps({"error": "not found"}), "application/json")
+            try:
+                rel = urllib.parse.parse_qs(url.query).get("path", [""])[0]
+                folder = inside(rel)
+                if not folder.is_dir():
+                    raise BagError("not a folder")
+                entries = []
+                for item in sorted(folder.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+                    if item.name.startswith("."):
+                        continue
+                    if is_bag(item):
+                        entries.append({"name": item.name, "bag": True})
+                    elif item.is_dir():
+                        entries.append({"name": item.name, "bag": False})
+                parent = str(folder.parent.relative_to(root)) if folder != root else ""
+                self.reply(200, json.dumps({"root": root.name, "path": "" if folder == root else str(folder.relative_to(root)),
+                                            "parent": "" if parent == "." else parent, "entries": entries}), "application/json")
+            except (BagError, OSError) as exc:
+                self.reply(200, json.dumps({"error": str(exc)}), "application/json")
+
+        def do_POST(self):
+            if not self.local() or self.path != "/api/compare" or "json" not in (self.headers.get("Content-Type") or ""):
+                return self.reply(403, json.dumps({"error": "forbidden"}), "application/json")
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+                if size > 10000:
+                    raise BagError("request too large")
+                body = json.loads(self.rfile.read(size) or b"{}")
+                base, cand = read_bag(inside(body["baseline"])), read_bag(inside(body["candidate"]))
+                report = compare(base, cand)
+                self.reply(200, json.dumps({"html": html_report(report, "bag_diff: %s vs %s" % (body["baseline"], body["candidate"]))}), "application/json")
+            except (BagError, OSError, KeyError, ValueError) as exc:
+                self.reply(200, json.dumps({"error": f"{exc}. {HINT}" if isinstance(exc, BagError) else str(exc)}), "application/json")
+
+    return http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler), root
+
+
+def serve(root, port, open_browser=True):
+    import threading
+    server, root = make_server(root, port)
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    print(f"bag_diff is serving {root} at {url}  (Ctrl+C to stop)")
+    if open_browser:
+        threading.Timer(0.5, lambda: __import__("webbrowser").open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def junit_xml(report):
     """The report as JUnit XML: one test case per check, so CI shows each failed check on its own."""
     import xml.etree.ElementTree as ET
@@ -421,6 +666,8 @@ def main(argv=None):
   bag_diff --demo                          try it without any bag, on built-in sample bags
   bag_diff golden/nav.mcap new/nav.mcap    compare a known-good bag with a new one
   bag_diff a.db3 b.db3 --junit r.xml       also write a JUnit report for CI
+  bag_diff a.db3 b.db3 --html r.html       also write a visual HTML report
+  bag_diff --serve ~/bags                  click-pick two bags in a local web page
 
 exit codes: 0 pass, 1 regression found, 2 a bag could not be read or compared""")
     parser.add_argument("baseline", nargs="?", help="known-good bag (directory, .db3 or .mcap)")
@@ -436,16 +683,27 @@ exit codes: 0 pass, 1 regression found, 2 a bag could not be read or compared"""
                         default=[], help="count and rate tolerance for one topic (glob ok), repeatable")
     parser.add_argument("--ignore", metavar="REGEX", help="skip topics matching this")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
+    parser.add_argument("--serve", nargs="?", const=".", metavar="FOLDER",
+                        help="open a local web page to click-pick two bags under FOLDER (default: here) and see the report")
+    parser.add_argument("--port", type=int, default=8765, help="port for --serve (default 8765, 0 picks a free one)")
+    parser.add_argument("--html", metavar="FILE", help="also write a self-contained HTML report with charts to FILE")
     parser.add_argument("--junit", metavar="FILE", help="also write the report as JUnit XML to FILE")
     parser.add_argument("-v", "--verbose", action="store_true", help="also list passing checks")
     args = vars(parser.parse_args(argv))
-    demo = args.pop("demo")
+    demo, serving, port = args.pop("demo"), args.pop("serve"), args.pop("port")
+    if serving is not None:
+        if demo or args["baseline"] or args["candidate"]:
+            parser.error("--serve takes a folder only, no bag arguments")
+        if not Path(serving).is_dir():
+            print(f"error: {serving} is not a folder", file=sys.stderr)
+            return 2
+        return serve(serving, port)
     if demo == bool(args["baseline"] or args["candidate"]):
         parser.error("give a baseline and a candidate bag, or --demo and nothing else")
     if not demo and not (args["baseline"] and args["candidate"]):
         parser.error("both a baseline and a candidate bag are needed")
     args["tolerance"] = dict(args["tolerance"])
-    as_json, verbose, junit = args.pop("json"), args.pop("verbose"), args.pop("junit")
+    as_json, verbose, junit, html_out = args.pop("json"), args.pop("verbose"), args.pop("junit"), args.pop("html")
     try:
         if demo:
             import tempfile
@@ -468,6 +726,13 @@ exit codes: 0 pass, 1 regression found, 2 a bag could not be read or compared"""
         try:
             with open(junit, "w", encoding="utf-8") as handle:
                 handle.write('<?xml version="1.0" encoding="UTF-8"?>\n' + junit_xml(report) + "\n")
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    if html_out:
+        try:
+            with open(html_out, "w", encoding="utf-8") as handle:
+                handle.write(html_report(report))
         except OSError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2

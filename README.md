@@ -44,6 +44,15 @@ Exit code: `0` pass, `1` regression, `2` bag could not be read or compared.
 
 Each failed check says why it matters and what to change. The same `why` and `fix` fields are in the `--json` output and in the JUnit report.
 
+## Look at the result
+
+```bash
+bag_diff good.mcap new.mcap --html report.html   # one self-contained page you can open or attach to a ticket
+bag_diff --serve ~/bags                          # local web page: click a baseline bag and a candidate bag, see the report
+```
+
+The report shows each topic's change from the baseline against the allowed band, the longest silence against its limit, and every failure with why it matters and how to fix it. Failures carry a label and a mark, not only a colour, and there is a table of every check. `--serve` listens on 127.0.0.1 only, stays inside the folder you give it and does not upload anything.
+
 ## Why this and not ros2 bag info or rqt_bag
 
 `ros2 bag info` summarizes one bag and `rqt_bag` lets you look at one bag by eye. Neither says whether a new recording is worse than a good one. `bag_diff` compares two bags topic by topic (message count, rate, longest silence, message type, transform jumps), exits non-zero on a regression and explains each finding, so a CI job can fail on it without anyone watching a plot. It reads the bag files directly and needs no ROS install.

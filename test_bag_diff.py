@@ -227,3 +227,34 @@ def test_errors_say_what_to_do_next(tmp_path, capsys):
         assert err.startswith("error:") and "hint:" in err and "--demo" in err
         assert "Traceback" not in err
     assert "no such table" not in err or "not a readable rosbag2" in err
+
+
+def test_html_report_marks_failures_and_escapes():
+    report = {"passed": False, "new_topics": ["/a<b>"], "checks": [
+        {"check": "count", "subject": "/x<y>", "ok": False, "detail": "10 -> 20 (+100.0%)", "change": 1.0, "tol": 0.1,
+         "why": "w", "fix": "f"},
+        {"check": "gap", "subject": "/z", "ok": True, "detail": "d", "value": 0.01, "limit": 0.05}]}
+    page = bag_diff.html_report(report)
+    assert "FAIL: 1 of 2 checks failed" in page and "✕ fail" in page and "✓ ok" in page
+    assert "/x<y>" not in page and "/x&lt;y&gt;" in page and "/a&lt;b&gt;" in page
+
+
+def test_serve_stays_inside_root_and_checks_host(tmp_path):
+    import http.client
+    import threading
+    (tmp_path / "run1").mkdir()
+    (tmp_path / "run1" / "x.mcap").write_bytes(b"")
+    server, _ = bag_diff.make_server(tmp_path, 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def get(path, host=None):
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1])
+        conn.request("GET", path, headers={"Host": host} if host else {})
+        return conn.getresponse().read().decode()
+    try:
+        assert '"bag": true' in get("/api/ls?path=run1")
+        assert "outside the folder" in get("/api/ls?path=..")
+        assert "forbidden host" in get("/api/ls?path=", host="evil.example")
+    finally:
+        server.shutdown()
+        server.server_close()
