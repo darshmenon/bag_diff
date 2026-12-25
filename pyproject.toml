@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "bag-diff"
 version = "0.1.0"
 description = "Regression check for ROS 2 bags: compare a known-good recording with a new one"
-readme = "README.md"
+dynamic = ["readme"]
 requires-python = ">=3.8"
 license = {text = "Apache-2.0"}
 

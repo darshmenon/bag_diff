@@ -11,7 +11,7 @@ Only two real bags were available on the development machine, and they are diffe
 ## Install and first run
 
 ```bash
-pip install git+https://github.com/darshmenon/bag_diff.git
+pip install bag-diff
 bag_diff --demo
 ```
 
@@ -36,7 +36,7 @@ FAIL tf_jump  map -> odom: jumps 0 -> 1 (largest 1.50 m, 0.0 deg)
 FAIL: 5 of 12 checks failed
 ```
 
-To also install the `zstandard` and `lz4` packages for compressed bags, use `pip install "bag-diff[compressed] @ git+https://github.com/darshmenon/bag_diff.git"`. You can also run `bag_diff.py` straight from a checkout.
+To also install the `zstandard` and `lz4` packages for compressed bags, use `pip install "bag-diff[compressed]"`. You can also run `bag_diff.py` straight from a checkout.
 
 ## Use on your own bags
 
