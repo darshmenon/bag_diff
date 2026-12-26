@@ -17,6 +17,8 @@ from pathlib import Path
 
 TF_TYPE = "tf2_msgs/msg/TFMessage"
 STATIC_TOPICS = {"/tf_static"}
+ODOM_TYPE = "nav_msgs/msg/Odometry"
+TWIST_TYPES = ("geometry_msgs/msg/Twist", "geometry_msgs/msg/TwistStamped")
 MCAP_MAGIC = b"\x89MCAP0\r\n"
 
 
@@ -43,11 +45,20 @@ HELP = {
            "check the node that broadcasts this transform and its parent frame"),
     "tf_jump": ("the pose jumps more often than before, a sign of localization or odometry glitches",
                 "inspect the pose source around the jump; raise --jump-translation or --jump-rotation if the jumps are expected"),
+    "distance": ("the robot drove a different distance, so it may have stalled, never started or taken another path",
+                 "check the planner and controller logs; widen --distance-tol if the path is meant to differ"),
+    "final_pose": ("the run ended somewhere else than the known-good run, so the goal may not have been reached",
+                   "check that both runs got the same goal; widen --pose-tol or --yaw-tol if that spread is normal"),
+    "speed": ("a higher speed was commanded than in the known-good run, which can break a safety or tuning limit",
+              "check the controller's velocity limits; widen --speed-tol if intended"),
 }
 
 
 class Bag:
-    def __init__(self):
+    def __init__(self, values=False):
+        self.values = values  # also decode odometry and velocity commands
+        self.odom = {}  # topic -> [(time_ns, x, y, yaw)]
+        self.cmd = {}  # topic -> [(linear speed, angular speed)]
         self.types = {}
         self.stamps = {}  # topic -> receive times in ns
         self.tf = {}  # (parent, child) -> [(time_ns, translation, quaternion)]
@@ -61,11 +72,15 @@ class Bag:
         if self.types[topic] == TF_TYPE and topic not in STATIC_TOPICS:
             for parent, child, trans, quat in decode_tf(data):
                 self.tf.setdefault((parent, child), []).append((time_ns, trans, quat))
+        elif self.values and self.types[topic] == ODOM_TYPE:
+            self.odom.setdefault(topic, []).append((time_ns, *decode_odom(data)))
+        elif self.values and self.types[topic] in TWIST_TYPES:
+            self.cmd.setdefault(topic, []).append(decode_twist(data, self.types[topic].endswith("Stamped")))
 
     def finish(self):
         for stamps in self.stamps.values():
             stamps.sort()
-        for samples in self.tf.values():
+        for samples in list(self.tf.values()) + list(self.odom.values()):
             samples.sort(key=lambda s: s[0])
         return self
 
@@ -109,6 +124,40 @@ def decode_tf(data):
         raise BagError(f"truncated TF message: {exc}")
 
 
+def yaw_of(x, y, z, w):
+    return math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+
+
+def decode_odom(data):
+    """x, y and yaw of a nav_msgs/Odometry message."""
+    try:
+        cdr = Cdr(data)
+        cdr.read("iI", 4)  # header stamp
+        cdr.string()  # frame_id
+        cdr.string()  # child_frame_id
+        x, y, _, *quat = cdr.read("7d", 8)
+    except struct.error as exc:
+        raise BagError(f"truncated Odometry message: {exc}")
+    if not all(map(math.isfinite, (x, y, *quat))):
+        raise BagError("Odometry message holds NaN or infinity")
+    return x, y, yaw_of(*quat)
+
+
+def decode_twist(data, stamped):
+    """Linear and angular speed of a Twist or TwistStamped message."""
+    try:
+        cdr = Cdr(data)
+        if stamped:
+            cdr.read("iI", 4)
+            cdr.string()
+        values = cdr.read("6d", 8)
+    except struct.error as exc:
+        raise BagError(f"truncated Twist message: {exc}")
+    if not all(map(math.isfinite, values)):
+        raise BagError("Twist message holds NaN or infinity")
+    return math.hypot(*values[:3]), math.hypot(*values[3:])
+
+
 def read_sqlite(path, bag):
     try:
         db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
@@ -117,12 +166,13 @@ def read_sqlite(path, bag):
             for tid, name, type_name in db.execute("SELECT id, name, type FROM topics"):
                 topics[tid] = name
                 bag.add_topic(name, type_name)
-            # Payloads are only loaded for TF, to keep memory low on big bags.
+            # Only the payloads that get decoded are loaded, to keep memory low on big bags.
+            decoded = [TF_TYPE] + ([ODOM_TYPE, *TWIST_TYPES] if bag.values else [])
             query = (
-                "SELECT m.topic_id, m.timestamp, CASE WHEN t.type = ? THEN m.data END "
+                f"SELECT m.topic_id, m.timestamp, CASE WHEN t.type IN ({','.join('?' * len(decoded))}) THEN m.data END "
                 "FROM messages m JOIN topics t ON t.id = m.topic_id"
             )
-            for tid, time_ns, data in db.execute(query, (TF_TYPE,)):
+            for tid, time_ns, data in db.execute(query, decoded):
                 bag.add_message(topics[tid], time_ns, data)
         finally:
             db.close()
@@ -268,7 +318,7 @@ def read_file(file, bag):
         READERS[suffix](plain, bag)
 
 
-def read_bag(path):
+def read_bag(path, values=False):
     """Read a bag file, or a rosbag2 directory with split files."""
     path = Path(path)
     if not path.exists():
@@ -279,7 +329,7 @@ def read_bag(path):
         files = [path] if inner_suffix(path) in READERS else []
     if not files:
         raise BagError(f"{path}: no .db3 or .mcap data found")
-    bag = Bag()
+    bag = Bag(values)
     for file in files:
         read_file(file, bag)
     return bag.finish()
@@ -305,8 +355,49 @@ def count_jumps(samples, max_translation, max_rotation_deg):
     return jumps
 
 
+def motion(samples):
+    """Path length, and end pose as seen from the start pose (so the odometry origin does not matter)."""
+    length = sum(math.dist(a[1:3], b[1:3]) for a, b in zip(samples, samples[1:]))
+    (_, x0, y0, yaw0), (_, x1, y1, yaw1) = samples[0], samples[-1]
+    dx, dy = x1 - x0, y1 - y0
+    c, s = math.cos(yaw0), math.sin(yaw0)
+    return length, (c * dx + s * dy, c * dy - s * dx), yaw1 - yaw0
+
+
+def value_checks(base, cand, check, wanted, distance_tol, pose_tol, yaw_tol, speed_tol, min_move=0.1):
+    """What the robot did, against the baseline. Topics missing in the candidate are already reported."""
+    found = False
+    for topic in sorted(base.odom):
+        if not wanted(topic):
+            continue
+        found = True
+        if topic not in cand.odom:
+            continue
+        a_len, a_end, a_yaw = motion(base.odom[topic])
+        b_len, b_end, b_yaw = motion(cand.odom[topic])
+        ok = max(a_len, b_len) <= min_move or abs(b_len - a_len) <= distance_tol * a_len
+        check("distance", topic, ok, f"travelled {a_len:.2f} -> {b_len:.2f} m")
+        off = math.dist(a_end, b_end)
+        turn = abs(math.degrees(math.remainder(b_yaw - a_yaw, math.tau)))
+        check("final_pose", topic, off <= pose_tol and turn <= yaw_tol,
+              f"ends {off:.2f} m and {turn:.1f} deg from the baseline end")
+    for topic in sorted(base.cmd):
+        if not wanted(topic):
+            continue
+        found = True
+        if topic not in cand.cmd:
+            continue
+        a_v, a_w = map(max, zip(*base.cmd[topic]))
+        b_v, b_w = map(max, zip(*cand.cmd[topic]))
+        ok = b_v <= a_v * (1 + speed_tol) + 0.01 and b_w <= a_w * (1 + speed_tol) + 0.01
+        check("speed", topic, ok, f"peak {a_v:.2f} -> {b_v:.2f} m/s, {a_w:.2f} -> {b_w:.2f} rad/s")
+    if not found:
+        raise BagError("--values found no Odometry or Twist messages in the baseline")
+
+
 def compare(base, cand, rate_tol=0.1, count_tol=0.1, gap_factor=2.0, min_gap=0.05,
-            jump_translation=0.5, jump_rotation=30.0, ignore=None, tolerance=None):
+            jump_translation=0.5, jump_rotation=30.0, ignore=None, tolerance=None,
+            values=False, distance_tol=0.2, pose_tol=0.25, yaw_tol=30.0, speed_tol=0.2):
     checks = []
     overrides = tolerance or {}
 
@@ -368,6 +459,9 @@ def compare(base, cand, rate_tol=0.1, count_tol=0.1, gap_factor=2.0, min_gap=0.0
             worst = max(after, key=lambda j: (j["distance"], j["angle"]))
             detail += f" (largest {worst['distance']:.2f} m, {worst['angle']:.1f} deg)"
         check("tf_jump", name, len(after) <= len(before), detail)
+
+    if values:
+        value_checks(base, cand, check, wanted, distance_tol, pose_tol, yaw_tol, speed_tol)
 
     new = sorted(t for t in cand.stamps if wanted(t) and cand.stamps[t] and not base.stamps.get(t))
     return {"passed": all(c["ok"] for c in checks), "checks": checks, "new_topics": new}
@@ -714,6 +808,12 @@ exit codes: 0 pass, 1 regression found, 2 a bag could not be read or compared"""
     parser.add_argument("--min-gap", type=float, default=0.05, help="gaps up to this many s always pass")
     parser.add_argument("--jump-translation", type=float, default=0.5, help="TF jump threshold, m")
     parser.add_argument("--jump-rotation", type=float, default=30.0, help="TF jump threshold, deg")
+    parser.add_argument("--values", action="store_true",
+                        help="also compare what the robot did: distance travelled, final pose and peak commanded speed")
+    parser.add_argument("--distance-tol", type=float, default=0.2, help="with --values: allowed path length change, fraction")
+    parser.add_argument("--pose-tol", type=float, default=0.25, help="with --values: allowed final position difference, m")
+    parser.add_argument("--yaw-tol", type=float, default=30.0, help="with --values: allowed final heading difference, deg")
+    parser.add_argument("--speed-tol", type=float, default=0.2, help="with --values: allowed peak speed increase, fraction")
     parser.add_argument("--tolerance", metavar="TOPIC=PERCENT", action="append", type=parse_tolerance,
                         default=[], help="count and rate tolerance for one topic (glob ok), repeatable")
     parser.add_argument("--ignore", metavar="REGEX", help="skip topics matching this")
@@ -736,6 +836,8 @@ exit codes: 0 pass, 1 regression found, 2 a bag could not be read or compared"""
             print(f"error: {serving} is not a folder", file=sys.stderr)
             return 2
         return serve(serving, port)
+    if demo and args["values"]:
+        parser.error("--values needs real bags: the demo bags carry no odometry or velocity data")
     if demo == bool(args["baseline"] or args["candidate"]):
         parser.error("give a baseline and a candidate bag, or --demo and nothing else")
     if not demo and not (args["baseline"] and args["candidate"]):
@@ -755,8 +857,8 @@ exit codes: 0 pass, 1 regression found, 2 a bag could not be read or compared"""
                 base, cand = read_bag(Path(tmp) / "baseline.mcap"), read_bag(Path(tmp) / "regressed.db3")
             args.pop("baseline"), args.pop("candidate")
         else:
-            base = read_bag(args.pop("baseline"))
-            cand = read_bag(args.pop("candidate"))
+            base = read_bag(args.pop("baseline"), args["values"])
+            cand = read_bag(args.pop("candidate"), args["values"])
         report = compare(base, cand, **args)
         csv_text = rate_csv(base, cand, csv_bin, args.get("ignore")) if csv_out else None
     except (BagError, OSError, re.error) as exc:

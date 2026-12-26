@@ -1,5 +1,6 @@
 import json
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -329,3 +330,63 @@ def test_serve_survives_odd_requests(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def cdr(strings, doubles):
+    out = bytearray(8 if strings else 0)  # header stamp
+    for text in strings:
+        out.extend(b"\0" * (-len(out) % 4))
+        out.extend(struct.pack("<I", len(text) + 1) + text.encode() + b"\0")
+    out.extend(b"\0" * (-len(out) % 8))
+    out.extend(struct.pack(f"<{len(doubles)}d", *doubles))
+    return b"\x00\x01\x00\x00" + bytes(out)
+
+
+def drive(path, step=0.01, speed=0.2, origin=0.0, stamped=False, writer=samples.write_mcap):
+    """One second of driving along x."""
+    twist = "/cmd_vel_stamped" if stamped else "/cmd_vel"
+    msgs = []
+    for i in range(20):
+        t = samples.SECOND + i * samples.SECOND // 20
+        msgs.append(("/odom", t, cdr(["odom", "base_link"], [origin + step * i, 0, 0, 0, 0, 0, 1])))
+        velocity = [speed, 0, 0, 0, 0, 0]
+        msgs.append((twist, t, cdr(["base_link"], velocity) if stamped else cdr([], velocity)))
+    writer(path, msgs)
+    return str(path)
+
+
+def value_failures(capsys, base, cand, *extra):
+    bag_diff.main([base, cand, "--values", "--json", *extra])
+    return failures(json.loads(capsys.readouterr().out))
+
+
+@pytest.mark.parametrize("writer,name", [(samples.write_mcap, "a.mcap"), (samples.write_sqlite, "a.db3")])
+def test_values_ignore_the_odometry_origin(tmp_path, capsys, writer, name):
+    base = drive(tmp_path / ("base_" + name), writer=writer)
+    cand = drive(tmp_path / name, origin=5.0, writer=writer)
+    assert value_failures(capsys, base, cand) == set()
+
+
+def test_robot_that_never_moves_fails(tmp_path, capsys):
+    base, cand = drive(tmp_path / "a.mcap", step=0.05), drive(tmp_path / "b.mcap", step=0.0)
+    assert bag_diff.main([base, cand]) == 0
+    capsys.readouterr()
+    assert value_failures(capsys, base, cand) == {("distance", "/odom"), ("final_pose", "/odom")}
+
+
+def test_faster_command_fails_until_allowed(tmp_path, capsys):
+    base, cand = drive(tmp_path / "a.mcap"), drive(tmp_path / "b.mcap", speed=0.5)
+    assert value_failures(capsys, base, cand) == {("speed", "/cmd_vel")}
+    assert value_failures(capsys, base, cand, "--speed-tol", "2") == set()
+
+
+def test_stamped_twist(tmp_path, capsys, monkeypatch):
+    monkeypatch.setitem(samples.TYPES, "/cmd_vel_stamped", "geometry_msgs/msg/TwistStamped")
+    base = drive(tmp_path / "a.mcap", stamped=True)
+    cand = drive(tmp_path / "b.mcap", speed=0.5, stamped=True)
+    assert value_failures(capsys, base, cand) == {("speed", "/cmd_vel_stamped")}
+
+
+def test_values_with_unreadable_payload_is_an_error(capsys):
+    assert bag_diff.main([str(BASE), str(BASE), "--values"]) == 2
+    assert "truncated" in capsys.readouterr().err
